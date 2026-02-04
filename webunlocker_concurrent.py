@@ -1,5 +1,4 @@
 import csv
-import json
 import math
 import random
 import threading
@@ -9,8 +8,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
-from urllib.parse import urlencode
-import http.client
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import sync_playwright
 
 # ================== 配置区域 ==================
 # 需要随机请求的 URL 列表（无需命令行传入）
@@ -34,131 +33,89 @@ OUTPUT_DIR = Path("webunlocker_results")
 # Web Unlocker 接口配置
 BASE_HOST = "webunlocker.thordata.com"
 AUTHORIZATION = "Bearer e75dec18487d038d55b8f6995e3c5f4b"
+
+# Browser 解锁器配置
+BROWSER_WS_ENDPOINT = "wss://td-customer-hXmAeb84tq6Np:iYJhWFrXHFsQ@ws-browser.thordata.com"
+GOTO_TIMEOUT_MS = 60000
 # =============================================
 
 
 def do_request(url: str) -> Dict[str, Any]:
     start = time.perf_counter()
     started_at = datetime.now().isoformat()
-    http_status = None
-    http_reason = None
-    body = b""
-
-    payload = {
-        "url": url,
-        "type": "html",
-        "js_render": "True",
-        "isjson": "1",
-    }
-
-    try:
-        conn = http.client.HTTPSConnection(BASE_HOST, timeout=90)
-        form_data = urlencode(payload)
-        headers = {
-            "Authorization": AUTHORIZATION,
-            "content-type": "application/x-www-form-urlencoded",
-        }
-        conn.request("POST", "/request", form_data, headers)
-        response = conn.getresponse()
-        http_status = response.status
-        http_reason = response.reason
-        body = response.read()
-    except Exception as exc:  # 网络或接口异常
-        duration = time.perf_counter() - start
-        return {
-            "请求时间": started_at,
-            "请求URL": url,
-            "响应时间(s)": round(duration, 4),
-            "接口状态码": http_status if http_status is not None else "n/a",
-            "响应内容状态码": "n/a",
-            "是否成功": False,
-            "接口错误码": http_status if http_status is not None else "n/a",
-            "响应内容错误码": "",
-            "错误备注": f"Interface error: {exc}",
-            "响应文件大小(KB)": round(len(body) / 1024, 4) if body else 0.0,
-        }
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
-
-    duration = time.perf_counter() - start
+    http_status: Any = "n/a"
     payload_status: Any = "n/a"
     payload_error_code: Any = ""
     error_notes = ""
     success = False
-    response_time = duration
+    html_content = ""
+    response_time = 0.0
 
     try:
-        payload_json = json.loads(body.decode("utf-8")) if body else {}
-        payload_status = payload_json.get("code", "n/a")
-        payload_error_code = payload_status if payload_status != 200 else ""
-
-        # 优先使用接口返回的 response_time
-        response_time_field = payload_json.get("response_time")
-        if response_time_field is not None:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.connect_over_cdp(BROWSER_WS_ENDPOINT)
+            page = browser.new_page()
             try:
-                response_time = float(response_time_field)
-            except (TypeError, ValueError):
-                response_time = duration
-
-        html_content = payload_json.get("html")
-        png_content = payload_json.get("png")
-        response_size_kb = len(body) / 1024 if body else 0.0
-
-        # 计算 png base64 的实际大小（KB）
-        png_size_kb = 0.0
-        if isinstance(png_content, str) and png_content.startswith("data:image/png;base64,"):
-            try:
-                png_base64 = png_content.split(",", 1)[1]
-                png_size_kb = len(png_base64) * 3 / 4 / 1024
-            except Exception:
-                png_size_kb = 0.0
-
-        if (
-            http_status == 200
-            and payload_status == 200
-            and (
-                # HTML 成功条件
-                (html_content and response_size_kb >= 2.0)
-                # PNG 成功条件（最小 png size）
-                or (
-                    isinstance(png_content, str)
-                    and png_content.startswith("data:image/png;base64,")
-                    and png_size_kb >= 5.0
+                response = page.goto(
+                    url,
+                    wait_until="domcontentloaded",
+                    timeout=GOTO_TIMEOUT_MS,
                 )
-            )
-        ):
-            success = True
-        else:
-            if http_status != 200:
-                error_notes = f"Interface error: {http_reason}"
-            elif payload_status != 200:
-                error_detail = payload_json.get("data")
-                if error_detail is None:
-                    error_detail = payload_json
-                error_notes = f"Payload error: {error_detail}"
-            else:
-                # http_status == 200 且 payload_status == 200，但内容不满足成功条件
-                if not html_content and not (
-                    isinstance(png_content, str)
-                    and png_content.startswith("data:image/png;base64,")
-                ):
-                    payload_error_code = "empty_content"
-                    error_notes = "Payload error: html/png is empty or invalid"
-                elif isinstance(png_content, str) and png_size_kb < 5.0:
-                    payload_error_code = "png_too_small"
-                    error_notes = f"Payload error: png size too small ({round(png_size_kb, 2)}KB)"
-                elif html_content and response_size_kb < 2.0:
-                    payload_error_code = "response_too_small"
-                    error_notes = "Payload error: response size < 2KB"
-                    
+                html_content = page.content()
+                http_status = response.status if response else "n/a"
+                response_time = time.perf_counter() - start
+            finally:
+                page.close()
+                browser.close()
+    except PlaywrightTimeoutError as exc:
+        response_time = time.perf_counter() - start
+        error_notes = f"Timeout: {exc}"
+        payload_error_code = "timeout"
+        return {
+            "请求时间": started_at,
+            "请求URL": url,
+            "响应时间(s)": round(response_time, 4),
+            "接口状态码": http_status,
+            "响应内容状态码": payload_status,
+            "是否成功": False,
+            "接口错误码": "timeout",
+            "响应内容错误码": payload_error_code,
+            "错误备注": error_notes,
+            "响应文件大小(KB)": 0.0,
+        }
     except Exception as exc:
-        payload_status = "invalid_json"
-        payload_error_code = "invalid_json"
-        error_notes = f"Response parse error: {exc}"
+        response_time = time.perf_counter() - start
+        error_notes = f"Interface error: {exc}"
+        payload_error_code = ""
+        return {
+            "请求时间": started_at,
+            "请求URL": url,
+            "响应时间(s)": round(response_time, 4),
+            "接口状态码": http_status,
+            "响应内容状态码": payload_status,
+            "是否成功": False,
+            "接口错误码": "interface_error",
+            "响应内容错误码": payload_error_code,
+            "错误备注": error_notes,
+            "响应文件大小(KB)": 0.0,
+        }
 
+    response_size_kb = (
+        len(html_content.encode("utf-8")) / 1024 if html_content else 0.0
+    )
+
+    if html_content and response_size_kb >= 2.0:
+        success = True
+        payload_status = 200
+    else:
+        if not html_content:
+            payload_error_code = "empty_content"
+            error_notes = "Payload error: html is empty"
+        elif response_size_kb < 2.0:
+            payload_error_code = "response_too_small"
+            error_notes = "Payload error: response size < 2KB"
+
+    interface_error_code = "" if http_status == 200 else http_status
     return {
         "请求时间": started_at,
         "请求URL": url,
@@ -166,10 +123,10 @@ def do_request(url: str) -> Dict[str, Any]:
         "接口状态码": http_status,
         "响应内容状态码": payload_status,
         "是否成功": success,
-        "接口错误码": "" if (success or http_status == 200) else http_status,
+        "接口错误码": "" if success else interface_error_code,
         "响应内容错误码": "" if success else payload_error_code,
         "错误备注": error_notes,
-        "响应文件大小(KB)": round(len(body) / 1024, 4),
+        "响应文件大小(KB)": round(response_size_kb, 4),
     }
 
 
